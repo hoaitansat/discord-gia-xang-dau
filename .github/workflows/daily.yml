@@ -1,10 +1,9 @@
-
 name: Daily Gas Price Update
 
 on:
   schedule:
-    - cron: "0 23 * * *"
-      timezone: "Asia/Ho_Chi_Minh"
+    # 16:00 UTC = 23:00 giờ Việt Nam
+    - cron: "0 16 * * *"
 
   workflow_dispatch:
 
