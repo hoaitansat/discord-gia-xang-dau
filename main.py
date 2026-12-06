@@ -1,161 +1,194 @@
-
 import os
 import re
 import requests
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin
 from datetime import datetime
-from zoneinfo import ZoneInfo
 
-BASE_URL = "https://minhbach.moit.gov.vn/"
-WEBHOOK = os.environ["DISCORD_WEBHOOK"]
+# Trang tin điều hành giá xăng dầu của Bộ Công Thương
+SOURCE_URL = (
+    "https://moit.gov.vn/tag/"
+    "%C4%90i%E1%BB%81u%20h%C3%A0nh%20gi%C3%A1%20x%C4%83ng%20d%E1%BA%A7u"
+)
+
+WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK")
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0"
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 Chrome/120.0 Safari/537.36"
+    )
 }
 
-def get_latest_notice():
+
+def get_page(url):
     response = requests.get(
-        BASE_URL, headers=HEADERS, timeout=30
+        url,
+        headers=HEADERS,
+        timeout=30
     )
     response.raise_for_status()
+    response.encoding = response.apparent_encoding
+    return response.text
 
-    soup = BeautifulSoup(response.text, "html.parser")
+
+def find_latest_article():
+    html = get_page(SOURCE_URL)
+    soup = BeautifulSoup(html, "html.parser")
 
     candidates = []
 
     for a in soup.find_all("a", href=True):
-        title = " ".join(a.stripped_strings)
+        title = " ".join(a.get_text(" ", strip=True).split())
+        href = a["href"]
 
-        if "điều hành giá xăng dầu" in title.lower():
-            url = urljoin(BASE_URL, a["href"])
+        title_lower = title.lower()
 
-            if "minhbach.moit.gov.vn" in url:
-                candidates.append((title, url))
+        if (
+            "điều hành giá xăng dầu" in title_lower
+            or "điều hành giá mặt hàng xăng dầu" in title_lower
+        ):
+            if href.startswith("/"):
+                href = "https://moit.gov.vn" + href
+            elif href.startswith("http://"):
+                href = href.replace("http://", "https://", 1)
 
-    if not candidates:
-        raise RuntimeError("Không tìm thấy thông báo xăng dầu")
+            if href.startswith("https://moit.gov.vn/"):
+                candidates.append((title, href))
 
-    # Sắp xếp theo ngày trong tiêu đề nếu có
-    def get_date(item):
-        match = re.search(
-            r"(\d{1,2})[/-](\d{1,2})[/-](20\d{2})",
-            item[0]
+    # Loại bỏ đường dẫn trùng nhau
+    unique = {}
+    for title, url in candidates:
+        unique[url] = title
+
+    if not unique:
+        raise RuntimeError(
+            "Không tìm thấy bài điều hành giá xăng dầu trên trang Bộ Công Thương."
         )
-        if match:
-            d, m, y = map(int, match.groups())
-            return datetime(y, m, d)
-        return datetime.min
 
-    candidates.sort(key=get_date, reverse=True)
+    # Bài mới nhất thường nằm đầu danh sách
+    article_url = next(iter(unique))
+    article_title = unique[article_url]
 
-    title, url = candidates[0]
-
-    article = requests.get(
-        url, headers=HEADERS, timeout=30
-    )
-    article.raise_for_status()
-
-    article_soup = BeautifulSoup(
-        article.text, "html.parser"
-    )
-
-    content = article_soup.get_text(" ", strip=True)
-
-    return title, url, content
+    return article_title, article_url
 
 
-def extract_prices(content):
-    products = [
-        ("Xăng E5 RON92",
-         r"E5\s*RON\s*92", "lít"),
+def extract_prices(article_url):
+    html = get_page(article_url)
+    soup = BeautifulSoup(html, "html.parser")
 
-        ("Xăng E10 RON95",
-         r"E10\s*RON\s*95(?:-III)?", "lít"),
+    # Lấy nội dung bài viết
+    for tag in soup(["script", "style", "noscript"]):
+        tag.decompose()
 
-        ("Xăng RON95",
-         r"(?<!E10)RON\s*95(?:-III)?", "lít"),
+    article_text = soup.get_text(" ", strip=True)
+    article_text = re.sub(r"\s+", " ", article_text)
 
-        ("Dầu Diesel",
-         r"Dầu\s*(?:đi[eê]zen|diesel)(?:\s*0[.,]05S)?", "lít"),
-
-        ("Dầu hỏa",
-         r"Dầu\s*hỏa", "lít"),
-
-        ("Dầu Mazut",
-         r"Dầu\s*mad[uú]t(?:\s*180CST\s*3[.,]5S)?", "kg"),
-    ]
+    # Các mặt hàng cần tìm
+    patterns = {
+        "Xăng E5 RON92": (
+            r"E5\s*RON\s*92\s*:\s*"
+            r"(?:không cao hơn\s*)?([\d.]+)\s*đồng/lít"
+        ),
+        "Xăng E10 RON95-III": (
+            r"E10\s*RON\s*95\s*[-–]?\s*III\s*:\s*"
+            r"(?:không cao hơn\s*)?([\d.]+)\s*đồng/lít"
+        ),
+        "Xăng RON95-III": (
+            r"(?<!E10)RON\s*95\s*[-–]?\s*III\s*:\s*"
+            r"(?:không cao hơn\s*)?([\d.]+)\s*đồng/lít"
+        ),
+        "Dầu Diesel 0.05S": (
+            r"(?:Dầu\s*)?đi[eê]zen\s*0[.,]05S\s*:\s*"
+            r"(?:không cao hơn\s*)?([\d.]+)\s*đồng/lít"
+        ),
+        "Dầu Mazut 180CST 3.5S": (
+            r"(?:Dầu\s*)?mad[uú]t\s*180CST\s*3[.,]5S\s*:\s*"
+            r"(?:không cao hơn\s*)?([\d.]+)\s*đồng/kg"
+        ),
+    }
 
     prices = []
 
-    for name, pattern, unit in products:
-        regex = (
-            pattern +
-            r".{0,180}?"
-            r"(\d{1,3}(?:[.,]\d{3})+|\d+)"
-            r"\s*đồng\s*/\s*" + unit
-        )
-
-        match = re.search(regex, content, re.I)
+    for name, pattern in patterns.items():
+        match = re.search(pattern, article_text, re.IGNORECASE)
 
         if match:
-            price = match.group(1)
-            prices.append((name, price, unit))
+            prices.append(
+                f"**{name}:** {match.group(1)} "
+                + ("đồng/kg" if "Mazut" in name else "đồng/lít")
+            )
 
-    if len(prices) < 2:
+    if not prices:
         raise RuntimeError(
-            "Không đọc được đủ giá xăng dầu. "
-            "Cần kiểm tra cấu trúc thông báo."
+            "Đã tìm thấy bài viết nhưng không đọc được các mức giá. "
+            "Không gửi giá để tránh đăng sai thông tin."
         )
 
-    return prices
-
-
-def send_discord(title, url, prices):
-    now = datetime.now(
-        ZoneInfo("Asia/Ho_Chi_Minh")
+    # Lấy ngày điều hành từ tiêu đề nếu có
+    date_match = re.search(
+        r"(\d{1,2}/\d{1,2}/\d{4})",
+        article_title
     )
 
-    fields = []
+    if date_match:
+        update_date = date_match.group(1)
+    else:
+        update_date = "Xem trong bài viết gốc"
 
-    for name, price, unit in prices:
-        fields.append({
-            "name": name,
-            "value": f"**{price} đồng/{unit}**",
-            "inline": True
-        })
+    return update_date, prices
 
-    embed = {
-        "title": "⛽ CẬP NHẬT GIÁ XĂNG DẦU",
-        "description": (
-            f"📅 Ngày cập nhật: {now:%d/%m/%Y}\n"
-            f"📢 Thông báo: {title}"
-        ),
-        "color": 16753920,
-        "fields": fields,
-        "footer": {
-            "text": "Nguồn: Bộ Công Thương"
-        },
-        "timestamp": now.isoformat()
+
+def send_discord(title, article_url, update_date, prices):
+    if not WEBHOOK_URL:
+        raise RuntimeError("Chưa thiết lập GitHub Secret DISCORD_WEBHOOK.")
+
+    description = "\n".join(prices)
+
+    payload = {
+        "embeds": [
+            {
+                "title": "⛽ THÔNG TIN GIÁ XĂNG DẦU",
+                "description": (
+                    f"**Ngày điều hành:** {update_date}\n\n"
+                    f"{description}\n\n"
+                    f"[Đọc thông báo gốc của Bộ Công Thương]"
+                    f"({article_url})"
+                ),
+                "color": 3447003,
+                "footer": {
+                    "text": "Nguồn: Bộ Công Thương"
+                },
+                "timestamp": datetime.utcnow().isoformat()
+            }
+        ]
     }
 
-    embed["fields"].append({
-        "name": "📄 Văn bản gốc",
-        "value": f"[Xem thông báo Bộ Công Thương]({url})",
-        "inline": False
-    })
-
     response = requests.post(
-        WEBHOOK,
-        json={"embeds": [embed]},
+        WEBHOOK_URL,
+        json=payload,
         timeout=30
     )
 
     response.raise_for_status()
-    print("Đã gửi giá xăng dầu lên Discord!")
+    print("Đã gửi thông tin lên Discord thành công.")
+
+
+def main():
+    print("Đang tìm thông tin giá xăng dầu...")
+
+    title, article_url = find_latest_article()
+    print("Đã tìm thấy:", title)
+    print("Đường dẫn:", article_url)
+
+    update_date, prices = extract_prices(article_url)
+
+    send_discord(
+        title,
+        article_url,
+        update_date,
+        prices
+    )
 
 
 if __name__ == "__main__":
-    title, url, content = get_latest_notice()
-    prices = extract_prices(content)
-    send_discord(title, url, prices)
+    main()
